@@ -62,6 +62,144 @@ export function stripHtml(html: string): string {
 }
 
 /**
+ * Converts Teams RichText/Html content into readable plain text.
+ *
+ * Unlike stripHtml, this keeps paragraph and list structure, quoted replies,
+ * and the shortcode representation used by custom emoji.
+ */
+export function htmlToText(html: string): string {
+  // Teams sometimes includes source newlines between tags. Treat them as HTML
+  // whitespace before inserting structural newlines of our own.
+  return convertRichText(html.replace(/\r?\n/g, ' '));
+}
+
+function convertRichText(html: string): string {
+  let text = replaceBlockquotes(html);
+  text = replaceImages(text);
+  text = text
+    .replace(/<br\b[^>]*>/gi, '\n')
+    .replace(/<li\b[^>]*>/gi, '- ')
+    .replace(/<\/li\s*>/gi, '\n')
+    .replace(/<\/(?:ul|ol)\s*>/gi, '\n')
+    .replace(/<\/(?:p|div|h[1-6]|tr)\s*>/gi, '\n\n')
+    .replace(/<\/(?:td|th)\s*>/gi, ' ')
+    .replace(/<[^>]*>/g, '');
+
+  return normalizeHtmlWhitespace(decodeHtmlEntities(text));
+}
+
+function replaceBlockquotes(html: string): string {
+  return html.replace(
+    /<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote\s*>/gi,
+    (_match, attributes: string, inner: string) => {
+      const itemType = getHtmlAttribute(attributes, 'itemtype');
+      const isReply = itemType?.toLowerCase() === 'http://schema.skype.com/reply';
+
+      if (isReply) {
+        const authorMarkup = getElementContentByItemprop(inner, 'strong', 'mri');
+        const previewMarkup = getElementContentByItemprop(inner, 'p', 'preview');
+        const author = authorMarkup === undefined
+          ? undefined
+          : collapseToOneLine(convertRichText(authorMarkup));
+        const preview = previewMarkup === undefined
+          ? undefined
+          : collapseToOneLine(convertRichText(previewMarkup));
+
+        if (author && preview) {
+          return `> ${author}: ${preview}\n\n`;
+        }
+
+        return `> ${convertRichText(inner)}\n\n`;
+      }
+
+      const innerText = convertRichText(inner);
+      return `${innerText.split('\n').map(line => `> ${line}`).join('\n')}\n\n`;
+    },
+  );
+}
+
+function replaceImages(html: string): string {
+  return html.replace(/<img\b[^>]*>/gi, tag => {
+    const alt = getHtmlAttribute(tag, 'alt');
+    const itemType = getHtmlAttribute(tag, 'itemtype');
+
+    if (itemType?.toLowerCase() === 'http://schema.skype.com/customemoji') {
+      const itemId = getHtmlAttribute(tag, 'itemid');
+      const fallback = itemId?.split(';')[0] ?? '';
+      return `[${alt ?? fallback}]`;
+    }
+
+    return alt ?? '';
+  });
+}
+
+function getElementContentByItemprop(
+  html: string,
+  element: string,
+  itemprop: string,
+): string | undefined {
+  const pattern = new RegExp(
+    `<${element}\\b([^>]*)>([\\s\\S]*?)<\\/${element}\\s*>`,
+    'gi',
+  );
+
+  for (const match of html.matchAll(pattern)) {
+    if (getHtmlAttribute(match[1], 'itemprop')?.toLowerCase() === itemprop.toLowerCase()) {
+      return match[2];
+    }
+  }
+
+  return undefined;
+}
+
+function getHtmlAttribute(tag: string, attribute: string): string | undefined {
+  const escapedAttribute = attribute.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(
+    `(?:^|\\s)${escapedAttribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    'i',
+  );
+  const match = pattern.exec(tag);
+  return match?.[1] ?? match?.[2] ?? match?.[3];
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_match, value: string) => decodeNumericEntity(value, 16))
+    .replace(/&#([0-9]+);/g, (_match, value: string) => decodeNumericEntity(value, 10))
+    .replace(/&amp;/gi, '&');
+}
+
+function decodeNumericEntity(value: string, radix: number): string {
+  const codePoint = parseInt(value, radix);
+  if (!Number.isFinite(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+    return `&#${radix === 16 ? 'x' : ''}${value};`;
+  }
+  return String.fromCodePoint(codePoint);
+}
+
+function normalizeHtmlWhitespace(text: string): string {
+  return text
+    .split('\n')
+    .map(line => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function collapseToOneLine(text: string): string {
+  return text
+    .replace(/\n+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+/**
  * Escapes HTML special characters in text.
  */
 export function escapeHtmlChars(text: string): string {

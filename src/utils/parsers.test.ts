@@ -8,6 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   stripHtml,
+  htmlToText,
   extractLinks,
   buildMessageLink,
   getConversationType,
@@ -88,6 +89,54 @@ describe('stripHtml', () => {
 
   it('returns empty string for empty input', () => {
     expect(stripHtml('')).toBe('');
+  });
+});
+
+describe('htmlToText', () => {
+  const paragraphsWithCustomEmoji = '<p>I\'m great thanks&nbsp;<span><img alt="meow-party" itemid="meow-party;0-weu-d15-704f" itemtype="http://schema.skype.com/CustomEmoji" src="https://x/y" style="width:20px; height:20px"></span>&nbsp;</p>\n<p>Just for my understanding, are the questions coming from the starlight or other teams? &nbsp;</p>';
+
+  it('preserves paragraphs and custom emoji', () => {
+    expect(htmlToText(paragraphsWithCustomEmoji)).toBe(
+      "I'm great thanks [meow-party]\n\nJust for my understanding, are the questions coming from the starlight or other teams?",
+    );
+  });
+
+  it('leaves stripHtml output unchanged for the custom emoji sample', () => {
+    expect(stripHtml(paragraphsWithCustomEmoji)).toBe(
+      "I'm great thanks Just for my understanding, are the questions coming from the starlight or other teams?",
+    );
+  });
+
+  it('keeps standard emoji from the image alt text', () => {
+    expect(htmlToText('<p>Hope you are too <span title="Smile" type="(smile)" class="animated-emoticon-20-smile" itemscope=""><img itemscope="" itemtype="http://schema.skype.com/Emoji" itemid="smile" src="https://x/20_f.png" title="Smile" alt="🙂" style="width:20px; height:20px"></span>&nbsp;I haven\'t had a chance yet</p>')).toBe(
+      "Hope you are too 🙂 I haven't had a chance yet",
+    );
+  });
+
+  it('formats reply quotes', () => {
+    expect(htmlToText('<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1788450525396"><strong itemprop="mri" itemid="8:orgid:a114">Butcher, Clare</strong><span itemprop="time" itemid="1788450525396"></span><p itemprop="preview">Okay so based on this I think we should update the ADR</p></blockquote>\n<p>No worries, I’ll take care of it.</p>')).toBe(
+      '> Butcher, Clare: Okay so based on this I think we should update the ADR\n\nNo worries, I’ll take care of it.',
+    );
+  });
+
+  it('formats reply quotes with emoji, paragraphs, lists, and empty trailing paragraphs', () => {
+    expect(htmlToText('<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1"><strong itemprop="mri" itemid="8:orgid:36c4">Linda Nimrodsson</strong><span itemprop="time" itemid="1"></span><p itemprop="preview">I am, question is if Naidu, Phani is 😉</p><span itemprop="emojis"><span itemprop="wink" itemid="37" alt="😉" itemtype="false"></span></span></blockquote>\n<p>I\'m happy with either option 😊</p>\n<p>From a strategic perspective:</p>\n<ul>\n<li>UK: Classic Search, Phase 2A</li><li>Nordics: Classic Search</li></ul>\n<p>That said, I\'m comfortable.</p>\n<p>&nbsp;</p>\n<p>&nbsp;</p>')).toBe(
+      "> Linda Nimrodsson: I am, question is if Naidu, Phani is 😉\n\nI'm happy with either option 😊\n\nFrom a strategic perspective:\n\n- UK: Classic Search, Phase 2A\n- Nordics: Classic Search\n\nThat said, I'm comfortable.",
+    );
+  });
+
+  it('keeps mention text and inline formatting text', () => {
+    expect(htmlToText('<p><span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="0">Kasture,</span>&nbsp;<span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="1">Sagar</span></p>\n<p style="margin-bottom:0px"><span style="font-size:inherit"><strong>Search Results does not use segment </strong><code><strong>0</strong></code><strong>.</strong> It classifies the full return trip as:</span></p>\n<ul>\n<li style="margin-top:0px">all segments <code>DYNAMIC</code> → Scheduled</li></ul>\n<p>&nbsp;</p>')).toBe(
+      'Kasture, Sagar\n\nSearch Results does not use segment 0. It classifies the full return trip as:\n\n- all segments DYNAMIC → Scheduled',
+    );
+  });
+
+  it('handles line breaks, entities, empty input, and plain text', () => {
+    expect(htmlToText('line one<br>line two<br/>Tom &amp; Jerry &#39;quoted&#39; &#x27;x&#x27;')).toBe(
+      "line one\nline two\nTom & Jerry 'quoted' 'x'",
+    );
+    expect(htmlToText('')).toBe('');
+    expect(htmlToText('no markup at all')).toBe('no markup at all');
   });
 });
 
