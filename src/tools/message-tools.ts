@@ -28,7 +28,7 @@ import {
 import { getFavorites, addFavorite, removeFavorite, getCustomEmojis } from '../api/csa-api.js';
 import { parseTeamsMessageUrl } from '../utils/parsers.js';
 import { ErrorCode, createError } from '../types/errors.js';
-import { SELF_CHAT_ID, MAX_THREAD_LIMIT, DEFAULT_THREAD_LIMIT, MAX_WAIT_SECONDS, STANDARD_EMOJIS } from '../constants.js';
+import { SELF_CHAT_ID, MAX_THREAD_LIMIT, MAX_CONVERSATION_LIMIT, DEFAULT_THREAD_LIMIT, MAX_WAIT_SECONDS, STANDARD_EMOJIS } from '../constants.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Schemas
@@ -118,7 +118,7 @@ export const GetMessageInputSchema = z.object({
 });
 
 export const ListChatsInputSchema = z.object({
-  limit: z.number().min(1).max(MAX_THREAD_LIMIT).optional().default(DEFAULT_THREAD_LIMIT),
+  limit: z.number().min(1).max(MAX_CONVERSATION_LIMIT).optional().default(DEFAULT_THREAD_LIMIT),
 });
 
 export const WaitForReplyInputSchema = z.object({
@@ -507,7 +507,7 @@ const listChatsToolDefinition: Tool = {
     properties: {
       limit: {
         type: 'number',
-        description: 'Maximum number of conversations to return (default: 50, max: 200).',
+        description: 'Maximum number of conversations to return (default: 50, max: 1000). The server returns every conversation in one response and this only slices that list, so raise it to see all of them.',
       },
     },
   },

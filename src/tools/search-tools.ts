@@ -7,6 +7,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { RegisteredTool, ToolContext, ToolResult } from './index.js';
 import { handleApiResult } from './index.js';
 import { searchMessages, searchEmails, searchChannels } from '../api/substrate-api.js';
+import { getMyTeamsAndChannels } from '../api/csa-api.js';
 import { getThreadMessages, getConsumptionHorizon, markAsRead } from '../api/chatsvc-api.js';
 import { parseTeamsMessageUrl } from '../utils/parsers.js';
 import { ErrorCode, createError } from '../types/errors.js';
@@ -38,13 +39,18 @@ export const GetThreadInputSchema = z.object({
   markRead: z.boolean().optional().default(false),
   order: z.enum(['asc', 'desc']).optional().default('desc'),
   since: z.string().optional(),
-}).refine(d => d.conversationId || d.fromUrl, {
-  message: 'Provide either conversationId or fromUrl',
+  cursor: z.string().min(1).optional(),
+}).refine(d => d.cursor || d.conversationId || d.fromUrl, {
+  message: 'Provide either cursor, conversationId, or fromUrl',
 });
 
 export const FindChannelInputSchema = z.object({
   query: z.string().min(1, 'Query cannot be empty'),
   limit: z.number().min(1).max(MAX_CHANNEL_LIMIT).optional().default(DEFAULT_CHANNEL_LIMIT),
+});
+
+export const ListChannelsInputSchema = z.object({
+  idsOnly: z.boolean().optional().default(false),
 });
 
 export const SearchEmailInputSchema = z.object({
@@ -60,13 +66,13 @@ export const SearchEmailInputSchema = z.object({
 
 const searchToolDefinition: Tool = {
   name: 'teams_search',
-  description: 'Search for messages in Microsoft Teams. Returns matching messages with sender, timestamp, content, conversationId (for replies), and pagination info. Supports operators: from:email, to:name, sent:YYYY-MM-DD, sent:today, is:Messages, is:Meetings, is:Channels, is:Chats, hasattachment:true, "Name" for @mentions. The in:channel operator only works reliably when combined with content (e.g., "meeting in:IT Support"). Combine with NOT to exclude. Results sorted by recency.',
+  description: 'Search for messages in Microsoft Teams. Returns matching messages with sender, timestamp, content, conversationId (for replies), and pagination info. Supports operators: from:email, to:name, sent:YYYY-MM-DD, sent:today, is:Messages (chats and meeting chats only, excludes channels), is:Meetings, is:Channels, is:Chats, hasattachment:true, "Name" for @mentions. The in:channel operator only works reliably when combined with content (e.g., "meeting in:IT Support"). Combine with NOT to exclude. Results sorted by recency.',
   inputSchema: {
     type: 'object',
     properties: {
       query: {
         type: 'string',
-        description: 'Search query with optional operators. WORKING: from:email (or name), to:name (spaces not dots - "to:rob macdonald"), sent:YYYY-MM-DD, sent:>=YYYY-MM-DD, sent:today, is:Messages, is:Meetings, is:Channels, is:Chats (case-sensitive, plural required), hasattachment:true, "Display Name" for @mentions. CHANNEL FILTER: in:channel only works reliably WITH content terms (e.g., "budget in:IT Support"). NEVER quote channel names. NOT WORKING: mentions:, sent:lastweek, @me, from:me, is:meeting (must be is:Meetings). Use teams_get_me first to get email/displayName.',
+        description: 'Search query with optional operators. WORKING: from:email (or name), to:name (spaces not dots - "to:rob macdonald"), sent:YYYY-MM-DD, sent:>=YYYY-MM-DD, sent:today, is:Messages (restricts to chats and meeting chats, excludes channel posts; works alone or with other operators), is:Meetings, is:Channels, is:Chats (case-sensitive, plural required), hasattachment:true, "Display Name" for @mentions. CHANNEL FILTER: in:channel only works reliably WITH content terms (e.g., "budget in:IT Support"). NEVER quote channel names. NOT WORKING: mentions:, sent:lastweek, @me, from:me, is:meeting (must be is:Meetings). Use teams_get_me first to get email/displayName.',
       },
       maxResults: {
         type: 'number',
@@ -120,6 +126,10 @@ const getThreadToolDefinition: Tool = {
         type: 'string',
         description: 'ISO 8601 timestamp (e.g., "2026-02-26T00:00:00Z"). When provided, only returns messages after this time.',
       },
+      cursor: {
+        type: 'string',
+        description: 'An opaque continuation returned as nextCursor by a previous call, which pages backwards to older messages. When supplied, conversationId, since, order and limit are ignored except that the result is still sorted according to order.',
+      },
     },
   },
 };
@@ -140,6 +150,20 @@ const findChannelToolDefinition: Tool = {
       },
     },
     required: ['query'],
+  },
+};
+
+const listChannelsToolDefinition: Tool = {
+  name: 'teams_list_channels',
+  description: 'Return every Teams channel the user belongs to. Compare channelIds with conversation ids from teams_list_chats to identify channels; this is more reliable than chatType because many channels are reported as chat.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      idsOnly: {
+        type: 'boolean',
+        description: 'Return only channelIds and totalChannels instead of team and channel details (default: false)',
+      },
+    },
   },
 };
 
@@ -213,9 +237,10 @@ async function handleGetThread(
   _ctx: ToolContext
 ): Promise<ToolResult> {
   // Resolve conversation and thread root from a deep link when fromUrl is given.
+  // A cursor is self-contained, so all request-shaping inputs are ignored when it is present.
   let conversationId = input.conversationId;
   let threadRootId = input.threadRootId;
-  if (input.fromUrl) {
+  if (input.fromUrl && !input.cursor) {
     const parsed = parseTeamsMessageUrl(input.fromUrl);
     if (!parsed) {
       return {
@@ -231,16 +256,16 @@ async function handleGetThread(
     threadRootId = threadRootId ?? parsed.threadRootId;
   }
 
-  if (!conversationId) {
+  if (!conversationId && !input.cursor) {
     return {
       success: false,
-      error: createError(ErrorCode.INVALID_INPUT, 'Provide either conversationId or fromUrl.'),
+      error: createError(ErrorCode.INVALID_INPUT, 'Provide either cursor, conversationId, or fromUrl.'),
     };
   }
 
-  // Validate since parameter if provided
+  // Validate since parameter if provided. Cursors carry their own paging state.
   let startTime: number | undefined;
-  if (input.since) {
+  if (input.since && !input.cursor) {
     const parsed = new Date(input.since).getTime();
     if (isNaN(parsed)) {
       return {
@@ -254,30 +279,35 @@ async function handleGetThread(
     startTime = parsed;
   }
 
-  const result = await getThreadMessages(conversationId, { 
+  const result = await getThreadMessages(conversationId ?? '', {
     limit: input.limit,
     order: input.order,
     startTime,
     replyToMessageId: threadRootId,
+    cursor: input.cursor,
   });
 
   if (!result.ok) {
     return { success: false, error: result.error };
   }
 
-  // Get unread status
+  const resultConversationId = result.value.conversationId || conversationId;
+
+  // Get unread status when the conversation ID is available.
   let unreadCount: number | undefined;
   let lastReadMessageId: string | undefined;
-  
-  const horizonResult = await getConsumptionHorizon(conversationId);
-  if (horizonResult.ok) {
+
+  const horizonResult = resultConversationId
+    ? await getConsumptionHorizon(resultConversationId)
+    : undefined;
+  if (horizonResult?.ok) {
     lastReadMessageId = horizonResult.value.lastReadMessageId;
-    
+
     // Count messages newer than the last-read message
     if (lastReadMessageId) {
       // Find the last-read message to get its timestamp
       const lastReadMsg = result.value.messages.find(m => m.id === lastReadMessageId);
-      
+
       if (lastReadMsg) {
         const lastReadTime = new Date(lastReadMsg.timestamp).getTime();
         unreadCount = result.value.messages.filter(
@@ -295,14 +325,14 @@ async function handleGetThread(
 
   // Mark as read if requested
   let markedAsRead = false;
-  if (input.markRead && result.value.messages.length > 0) {
+  if (input.markRead && result.value.messages.length > 0 && resultConversationId) {
     // Find the latest message - depends on sort order
     // desc (default): newest is first [0], asc: newest is last [-1]
-    const latestMessage = input.order === 'asc' 
+    const latestMessage = input.order === 'asc'
       ? result.value.messages[result.value.messages.length - 1]
       : result.value.messages[0];
     if (latestMessage) {
-      const markResult = await markAsRead(conversationId, latestMessage.id);
+      const markResult = await markAsRead(resultConversationId, latestMessage.id);
       markedAsRead = markResult.ok;
     }
   }
@@ -310,11 +340,13 @@ async function handleGetThread(
   return {
     success: true,
     data: {
-      conversationId: result.value.conversationId,
+      conversationId: resultConversationId ?? result.value.conversationId,
       messageCount: result.value.messages.length,
       unreadCount,
       lastReadMessageId,
       markedAsRead: input.markRead ? markedAsRead : undefined,
+      nextCursor: result.value.nextCursor,
+      rawCount: result.value.rawCount,
       messages: result.value.messages,
     },
   };
@@ -371,6 +403,32 @@ async function handleFindChannel(
   }));
 }
 
+async function handleListChannels(
+  input: z.infer<typeof ListChannelsInputSchema>,
+  _ctx: ToolContext
+): Promise<ToolResult> {
+  const result = await getMyTeamsAndChannels();
+
+  return handleApiResult(result, (value) => {
+    const channels = value.teams.flatMap(team => team.channels);
+    const channelIds = [...new Set(channels.map(channel => channel.channelId))];
+
+    if (input.idsOnly) {
+      return {
+        channelIds,
+        totalChannels: channelIds.length,
+      };
+    }
+
+    return {
+      teams: value.teams,
+      channels,
+      channelIds,
+      totalChannels: channelIds.length,
+    };
+  });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Exports
 // ─────────────────────────────────────────────────────────────────────────────
@@ -393,6 +451,12 @@ export const findChannelTool: RegisteredTool<typeof FindChannelInputSchema> = {
   handler: handleFindChannel,
 };
 
+export const listChannelsTool: RegisteredTool<typeof ListChannelsInputSchema> = {
+  definition: listChannelsToolDefinition,
+  schema: ListChannelsInputSchema,
+  handler: handleListChannels,
+};
+
 export const searchEmailTool: RegisteredTool<typeof SearchEmailInputSchema> = {
   definition: searchEmailToolDefinition,
   schema: SearchEmailInputSchema,
@@ -400,4 +464,4 @@ export const searchEmailTool: RegisteredTool<typeof SearchEmailInputSchema> = {
 };
 
 /** All search-related tools. */
-export const searchTools = [searchTool, getThreadTool, findChannelTool, searchEmailTool];
+export const searchTools = [searchTool, getThreadTool, findChannelTool, listChannelsTool, searchEmailTool];

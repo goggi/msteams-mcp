@@ -60,6 +60,10 @@ export interface ThreadMessage {
 export interface GetThreadResult {
   conversationId: string;
   messages: ThreadMessage[];
+  /** Opaque continuation URL for fetching older messages, when available. */
+  nextCursor?: string;
+  /** Number of messages returned by the API before filtering. */
+  rawCount: number;
 }
 
 /** Result of editing a message. */
@@ -419,16 +423,17 @@ export async function getMessage(
 
 /**
  * Gets messages from a Teams conversation/thread.
- * 
+ *
  * @param conversationId - The conversation ID to fetch messages from
  * @param options.limit - Maximum messages to return (default 50)
  * @param options.startTime - Fetch messages from this timestamp onwards
  * @param options.order - Sort order: 'desc' (newest-first, default) or 'asc' (oldest-first)
  * @param options.replyToMessageId - For channels: scope to replies of a specific top-level post
+ * @param options.cursor - Opaque continuation URL for fetching older messages
  */
 export async function getThreadMessages(
   conversationId: string,
-  options: { limit?: number; startTime?: number; order?: 'asc' | 'desc'; replyToMessageId?: string } = {}
+  options: { limit?: number; startTime?: number; order?: 'asc' | 'desc'; replyToMessageId?: string; cursor?: string } = {}
 ): Promise<Result<GetThreadResult>> {
   const authResult = requireMessageAuthWithConfig();
   if (!authResult.ok) {
@@ -437,14 +442,38 @@ export async function getThreadMessages(
   const { auth, region, baseUrl } = authResult.value;
   const limit = options.limit ?? 50;
 
-  let url = CHATSVC_API.messages(region, conversationId, options.replyToMessageId, baseUrl);
-  url += `?view=msnp24Equivalent|supportsMessageProperties&pageSize=${limit}`;
+  let url: string;
+  if (options.cursor !== undefined) {
+    try {
+      const cursorOrigin = new URL(options.cursor).origin;
+      const baseOrigin = new URL(baseUrl).origin;
+      if (cursorOrigin !== baseOrigin) {
+        return err(createError(
+          ErrorCode.INVALID_INPUT,
+          'Cursor URL must use the configured Teams origin.'
+        ));
+      }
+    } catch {
+      return err(createError(
+        ErrorCode.INVALID_INPUT,
+        'Cursor must be a valid URL on the configured Teams origin.'
+      ));
+    }
+    // Keep the continuation URL opaque and fetch it byte-for-byte as supplied.
+    url = options.cursor;
+  } else {
+    url = CHATSVC_API.messages(region, conversationId, options.replyToMessageId, baseUrl);
+    url += `?view=msnp24Equivalent|supportsMessageProperties&pageSize=${limit}`;
 
-  if (options.startTime) {
-    url += `&startTime=${options.startTime}`;
+    if (options.startTime) {
+      url += `&startTime=${options.startTime}`;
+    }
   }
 
-  const response = await httpRequest<{ messages?: unknown[] }>(
+  const response = await httpRequest<{
+    messages?: unknown[];
+    _metadata?: { backwardLink?: string };
+  }>(
     url,
     {
       method: 'GET',
@@ -457,10 +486,18 @@ export async function getThreadMessages(
   }
 
   const rawMessages = response.value.data.messages;
+  const rawCount = Array.isArray(rawMessages) ? rawMessages.length : 0;
+  const backwardLink = response.value.data._metadata?.backwardLink;
+  const nextCursor = typeof backwardLink === 'string' && backwardLink.length > 0
+    ? backwardLink
+    : undefined;
+
   if (!Array.isArray(rawMessages)) {
     return ok({
       conversationId,
       messages: [],
+      nextCursor,
+      rawCount,
     });
   }
 
@@ -558,6 +595,8 @@ export async function getThreadMessages(
   return ok({
     conversationId,
     messages,
+    nextCursor,
+    rawCount,
   });
 }
 

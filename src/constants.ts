@@ -31,6 +31,10 @@ export const DEFAULT_THREAD_LIMIT = 50;
 /** Maximum limit for thread messages. */
 export const MAX_THREAD_LIMIT = 200;
 
+/** Maximum conversations returned by teams_list_chats. The endpoint returns all
+ * conversations in one response and the limit only slices that list. */
+export const MAX_CONVERSATION_LIMIT = 1000;
+
 /** Default limit for people search. */
 export const DEFAULT_PEOPLE_LIMIT = 10;
 

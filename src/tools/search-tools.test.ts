@@ -7,14 +7,42 @@
  * the tool registry. A sync test validates these match the actual exports.
  */
 
-import { describe, it, expect } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { getThreadMessages } from '../api/chatsvc-messaging.js';
+import { requireMessageAuthWithConfig } from '../utils/auth-guards.js';
+import { httpRequest } from '../utils/http.js';
 import {
   DEFAULT_THREAD_LIMIT,
   MAX_THREAD_LIMIT,
 } from '../constants.js';
+import { ListChannelsInputSchema, listChannelsTool } from './search-tools.js';
 
-// Local schema definitions to avoid circular imports through registry
+const channelApiMocks = vi.hoisted(() => ({
+  getMyTeamsAndChannels: vi.fn(),
+}));
+
+vi.mock('../api/csa-api.js', () => ({
+  getMyTeamsAndChannels: channelApiMocks.getMyTeamsAndChannels,
+}));
+vi.mock('./index.js', () => ({
+  handleApiResult: (
+    result: { ok: boolean; value?: unknown; error?: unknown },
+    transform: (value: unknown) => Record<string, unknown>
+  ) => result.ok
+    ? { success: true, data: transform(result.value) }
+    : { success: false, error: result.error },
+}));
+vi.mock('../utils/auth-guards.js', () => ({
+  getTeamsBaseUrl: vi.fn(),
+  getTenantId: vi.fn(),
+  requireMessageAuth: vi.fn(),
+  requireMessageAuthWithConfig: vi.fn(),
+  requireSkypeSpacesAuthWithConfig: vi.fn(),
+}));
+vi.mock('../utils/http.js', () => ({ httpRequest: vi.fn() }));
+
+// Local schema definitions to avoid circular import issues through the tool registry
 // These MUST match the actual schemas in search-tools.ts and message-tools.ts
 const GetThreadInputSchema = z.object({
   conversationId: z.string().min(1, 'Conversation ID cannot be empty').optional(),
@@ -24,8 +52,9 @@ const GetThreadInputSchema = z.object({
   markRead: z.boolean().optional().default(false),
   order: z.enum(['asc', 'desc']).optional().default('desc'),
   since: z.string().optional(),
-}).refine(d => d.conversationId || d.fromUrl, {
-  message: 'Provide either conversationId or fromUrl',
+  cursor: z.string().min(1).optional(),
+}).refine(d => d.cursor || d.conversationId || d.fromUrl, {
+  message: 'Provide either cursor, conversationId, or fromUrl',
 });
 
 const GetActivityInputSchema = z.object({
@@ -60,11 +89,21 @@ describe('GetThreadInputSchema', () => {
       markRead: true,
       order: 'asc',
       since: '2026-02-25T12:00:00Z',
+      cursor: 'https://teams.microsoft.com/api/chatsvc/amer/messages?page=older',
     });
     expect(result.limit).toBe(10);
     expect(result.markRead).toBe(true);
     expect(result.order).toBe('asc');
     expect(result.since).toBe('2026-02-25T12:00:00Z');
+    expect(result.cursor).toBe('https://teams.microsoft.com/api/chatsvc/amer/messages?page=older');
+  });
+
+  it('accepts a cursor without a conversation ID', () => {
+    const result = GetThreadInputSchema.parse({
+      cursor: 'https://teams.microsoft.com/api/chatsvc/amer/messages?page=older',
+    });
+    expect(result.cursor).toBe('https://teams.microsoft.com/api/chatsvc/amer/messages?page=older');
+    expect(result.order).toBe('desc');
   });
 
   it('rejects empty conversationId', () => {
@@ -263,5 +302,270 @@ describe('schema sync validation', () => {
       limit: 75,
       syncState: 'test-token-123',
     });
+  });
+});
+
+describe('getThreadMessages paging', () => {
+  const baseUrl = 'https://teams.microsoft.com';
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(requireMessageAuthWithConfig).mockReturnValue({
+      ok: true,
+      value: {
+        auth: {
+          skypeToken: 'skype-token',
+          authToken: 'auth-token',
+          userMri: '8:orgid:me',
+        },
+        region: 'amer',
+        baseUrl,
+      },
+    });
+  });
+
+  function rawMessage(
+    id: string,
+    messagetype = 'Text',
+    timestamp = '2026-09-07T00:00:00.000Z'
+  ) {
+    return {
+      id,
+      messagetype,
+      content: id,
+      from: '8:orgid:sender',
+      originalarrivaltime: timestamp,
+    };
+  }
+
+  function mockThreadResponse(data: {
+    messages?: unknown[];
+    _metadata?: { backwardLink?: string };
+  }) {
+    vi.mocked(httpRequest).mockResolvedValue({
+      ok: true,
+      value: { data, status: 200, headers: new Headers() },
+    });
+  }
+
+  it('returns a non-empty backwardLink as nextCursor', async () => {
+    const nextCursor = `${baseUrl}/api/chatsvc/amer/messages?page=older`;
+    mockThreadResponse({
+      messages: [rawMessage('message-1')],
+      _metadata: { backwardLink: nextCursor },
+    });
+
+    const result = await getThreadMessages('19:abc@thread.tacv2');
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.nextCursor).toBe(nextCursor);
+      expect(result.value.rawCount).toBe(1);
+    }
+  });
+
+  it('leaves nextCursor undefined when metadata is absent', async () => {
+    mockThreadResponse({ messages: [rawMessage('message-1')] });
+
+    const result = await getThreadMessages('19:abc@thread.tacv2');
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.nextCursor).toBeUndefined();
+  });
+
+  it('leaves nextCursor undefined when backwardLink is empty', async () => {
+    mockThreadResponse({
+      messages: [rawMessage('message-1')],
+      _metadata: { backwardLink: '' },
+    });
+
+    const result = await getThreadMessages('19:abc@thread.tacv2');
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.nextCursor).toBeUndefined();
+  });
+
+  it('reports rawCount before filtering non-message entries', async () => {
+    mockThreadResponse({
+      messages: [
+        rawMessage('real-old', 'Text', '2026-09-07T00:00:01.000Z'),
+        rawMessage('typing', 'Control/Typing', '2026-09-07T00:00:02.000Z'),
+        rawMessage('member', 'ThreadActivity/AddMember', '2026-09-07T00:00:03.000Z'),
+        rawMessage('real-new', 'Text', '2026-09-07T00:00:04.000Z'),
+      ],
+    });
+
+    const result = await getThreadMessages('19:abc@thread.tacv2');
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.rawCount).toBe(4);
+      expect(result.value.messages.map(message => message.id)).toEqual(['real-new', 'real-old']);
+    }
+  });
+
+  it('rejects a cursor from a different origin without making a request', async () => {
+    const result = await getThreadMessages('19:abc@thread.tacv2', {
+      cursor: 'https://evil.example/api/messages?page=older',
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe('INVALID_INPUT');
+    expect(httpRequest).not.toHaveBeenCalled();
+  });
+
+  it('fetches a supplied cursor URL exactly as provided', async () => {
+    const cursor = `${baseUrl}/api/chatsvc/amer/messages?page=older&token=%2Fopaque%2Bvalue`;
+    mockThreadResponse({ messages: [] });
+
+    const result = await getThreadMessages('ignored-conversation', {
+      cursor,
+      limit: 1,
+      startTime: Date.now(),
+      order: 'asc',
+      replyToMessageId: 'ignored-root',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(httpRequest).toHaveBeenCalledOnce();
+    expect(vi.mocked(httpRequest).mock.calls[0]?.[0]).toBe(cursor);
+  });
+});
+
+describe('teams_list_channels', () => {
+  beforeEach(() => {
+    channelApiMocks.getMyTeamsAndChannels.mockReset();
+  });
+
+  function makeChannel(
+    channelId: string,
+    channelName: string,
+    teamName: string,
+    teamId: string
+  ) {
+    return {
+      channelId,
+      channelName,
+      teamName,
+      teamId,
+      channelType: 'Standard',
+      isMember: true,
+    };
+  }
+
+  function makeTeam(teamId: string, teamName: string, channels: ReturnType<typeof makeChannel>[] = []) {
+    return {
+      teamId,
+      teamName,
+      threadId: `19:${teamId}@thread.tacv2`,
+      channels,
+    };
+  }
+
+  it('returns teams, flattened channels, unique ids, and the count', async () => {
+    const firstChannel = makeChannel('channel-1', 'General', 'Team One', 'group-1');
+    const secondChannel = makeChannel('channel-2', 'Planning', 'Team Two', 'group-2');
+    const teams = [
+      makeTeam('team-1', 'Team One', [firstChannel]),
+      makeTeam('team-2', 'Team Two', [secondChannel]),
+    ];
+    channelApiMocks.getMyTeamsAndChannels.mockResolvedValueOnce({ ok: true, value: { teams } });
+
+    const result = await listChannelsTool.handler(
+      ListChannelsInputSchema.parse({}),
+      {} as never
+    );
+
+    expect(result).toEqual({
+      success: true,
+      data: {
+        teams,
+        channels: [firstChannel, secondChannel],
+        channelIds: ['channel-1', 'channel-2'],
+        totalChannels: 2,
+      },
+    });
+    expect(channelApiMocks.getMyTeamsAndChannels).toHaveBeenCalledOnce();
+  });
+
+  it('returns only ids and count when idsOnly is true', async () => {
+    const teams = [
+      makeTeam('team-1', 'Team One', [makeChannel('channel-1', 'General', 'Team One', 'group-1')]),
+      makeTeam('team-2', 'Team Two', [makeChannel('channel-2', 'Planning', 'Team Two', 'group-2')]),
+    ];
+    channelApiMocks.getMyTeamsAndChannels.mockResolvedValueOnce({ ok: true, value: { teams } });
+
+    const result = await listChannelsTool.handler(
+      ListChannelsInputSchema.parse({ idsOnly: true }),
+      {} as never
+    );
+
+    expect(result).toEqual({
+      success: true,
+      data: {
+        channelIds: ['channel-1', 'channel-2'],
+        totalChannels: 2,
+      },
+    });
+  });
+
+  it('deduplicates channel ids while preserving the flattened channel entries', async () => {
+    const firstEntry = makeChannel('shared-channel', 'Shared', 'Team One', 'group-1');
+    const secondEntry = makeChannel('shared-channel', 'Shared', 'Team Two', 'group-2');
+    const teams = [
+      makeTeam('team-1', 'Team One', [firstEntry]),
+      makeTeam('team-2', 'Team Two', [secondEntry]),
+    ];
+    channelApiMocks.getMyTeamsAndChannels.mockResolvedValueOnce({ ok: true, value: { teams } });
+
+    const result = await listChannelsTool.handler(
+      ListChannelsInputSchema.parse({}),
+      {} as never
+    );
+
+    expect(result).toEqual({
+      success: true,
+      data: expect.objectContaining({
+        channels: [firstEntry, secondEntry],
+        channelIds: ['shared-channel'],
+        totalChannels: 1,
+      }),
+    });
+  });
+
+  it('includes teams with no channels and reports zero channels for an empty list', async () => {
+    const teams = [makeTeam('team-empty', 'Empty Team')];
+    channelApiMocks.getMyTeamsAndChannels.mockResolvedValueOnce({ ok: true, value: { teams } });
+
+    const result = await listChannelsTool.handler(
+      ListChannelsInputSchema.parse({}),
+      {} as never
+    );
+
+    expect(result).toEqual({
+      success: true,
+      data: {
+        teams,
+        channels: [],
+        channelIds: [],
+        totalChannels: 0,
+      },
+    });
+  });
+
+  it('surfaces an API error as a tool error', async () => {
+    const error = {
+      code: 'AUTH_REQUIRED',
+      message: 'Teams authentication is required',
+      retryable: false,
+    };
+    channelApiMocks.getMyTeamsAndChannels.mockResolvedValueOnce({ ok: false, error });
+
+    const result = await listChannelsTool.handler(
+      ListChannelsInputSchema.parse({}),
+      {} as never
+    );
+
+    expect(result).toEqual({ success: false, error });
   });
 });
