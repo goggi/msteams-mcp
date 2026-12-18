@@ -195,4 +195,18 @@ describe('Copilot protocol', () => {
     send({ type: 3, invocationId: '0' });
     await expect(resultPromise).resolves.toMatchObject({ text: 'Rain forms' });
   });
+
+  it('fails with a throttle error when Copilot rate-limits the user', async () => {
+    const listeners = new Map<string, (event: { data?: unknown }) => void>();
+    const socket = {
+      readyState: 1, send: () => undefined, close: () => undefined,
+      addEventListener: (type: string, listener: (event: { data?: unknown }) => void) => listeners.set(type, listener),
+      removeEventListener: (type: string) => listeners.delete(type),
+    };
+    const request = buildCopilotRequest('hello', identity);
+    const resultPromise = collectCopilotResponse(socket, request, 500);
+    listeners.get('message')?.({ data: '{}' + RECORD_SEPARATOR });
+    listeners.get('message')?.({ data: JSON.stringify({ type: 2, invocationId: '0', item: { result: { value: 'Throttled', errorCode: 'PerUserThrottled' }, messages: [{ author: 'bot', text: 'We are temporarily unable to respond.' }] } }) + RECORD_SEPARATOR });
+    await expect(resultPromise).rejects.toThrow('throttled');
+  });
 });

@@ -9,7 +9,7 @@ export const COPILOT_REQUEST_TIMEOUT_MS = 120_000;
 export const COPILOT_THINK_DEEPER_TIMEOUT_MS = 300_000;
 
 export class CopilotClientError extends Error {
-  constructor(public readonly reason: 'missing_session' | 'expired_session' | 'unsupported_runtime' | 'connection' | 'timeout' | 'backend' | 'invalid_response', message: string) {
+  constructor(public readonly reason: 'missing_session' | 'expired_session' | 'unsupported_runtime' | 'connection' | 'timeout' | 'backend' | 'invalid_response' | 'throttled', message: string) {
     super(message);
     this.name = 'CopilotClientError';
   }
@@ -85,6 +85,7 @@ export async function sendCopilotChat(prompt: string, session: CopilotSession, t
   } catch (error) {
     if (error instanceof CopilotClientError) throw error;
     const message = error instanceof Error ? error.message : '';
+    if (message.includes('throttled')) throw new CopilotClientError('throttled', 'Copilot is rate-limiting this user; try again later');
     if (message.includes('timed out')) throw new CopilotClientError('timeout', 'Copilot request timed out');
     if (message.includes('no final') || message.includes('Invalid')) throw new CopilotClientError('invalid_response', 'Copilot returned an incomplete response');
     if (message.includes('backend')) throw new CopilotClientError('backend', 'Copilot backend returned an error');

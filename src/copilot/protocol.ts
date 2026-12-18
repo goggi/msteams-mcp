@@ -222,6 +222,9 @@ export function collectCopilotResponse(socket: CopilotSocket, request: CopilotRe
             if (invocationId !== undefined && invocationId !== '0') { finish(new Error('Copilot response correlation failed')); continue; }
           }
           if (type === 2) {
+            const result = (value as { item?: { result?: { value?: unknown } } }).item?.result?.value;
+            // Seen live 2026-12-18: errorCode PerUserThrottled after ~100+ requests in an hour.
+            if (result === 'Throttled') { finish(new Error('Copilot throttled this user')); continue; }
             const text = botText(value);
             if (text) {
               sawSuccessfulItem = true; fragments.push(text);

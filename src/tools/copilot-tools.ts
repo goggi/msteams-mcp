@@ -28,6 +28,7 @@ function mapClientError(error: unknown): ToolResult {
   if (error instanceof CopilotClientError) {
     if (error.reason === 'missing_session') return copilotError(ErrorCode.AUTH_REQUIRED, 'Copilot is not logged in.');
     if (error.reason === 'expired_session') return copilotError(ErrorCode.AUTH_EXPIRED, 'Copilot session expired.');
+    if (error.reason === 'throttled') return copilotError(ErrorCode.RATE_LIMITED, 'Copilot is rate-limiting this account; wait a few minutes before retrying.', true);
     if (error.reason === 'timeout') return copilotError(ErrorCode.TIMEOUT, 'Copilot request timed out.', true);
     if (error.reason === 'backend') return copilotError(ErrorCode.API_ERROR, 'Copilot backend returned an error.', true);
     if (error.reason === 'unsupported_runtime') return copilotError(ErrorCode.UNKNOWN, 'Copilot requires Node 22 or newer with native WebSocket support.');
