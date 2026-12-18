@@ -12,6 +12,7 @@ import {
   extractMessageAuth,
   extractCsaToken,
   extractSubstrateToken,
+  extractGraphToken,
   extractSkypeSpacesToken,
   extractRegionConfig,
   getUserProfile,
@@ -90,6 +91,47 @@ export async function requireSubstrateTokenAsync(): Promise<Result<string, McpEr
   }
 
   return ok(token);
+}
+
+/**
+ * Checks if the Microsoft Graph token needs refresh (missing, expired, or approaching expiry).
+ */
+function shouldRefreshGraphToken(): boolean {
+  const graph = extractGraphToken();
+  if (!graph) return true;
+
+  const timeRemaining = graph.expiry.getTime() - Date.now();
+  return timeRemaining < TOKEN_REFRESH_THRESHOLD_MS;
+}
+
+/**
+ * Requires a valid Microsoft Graph token with proactive HTTP/browser refresh.
+ * Used for Outlook Mail API operations via the shared Teams MSAL session.
+ */
+export async function requireGraphTokenAsync(): Promise<Result<string, McpError>> {
+  let refreshFailure: McpError | undefined;
+  if (shouldRefreshGraphToken()) {
+    const refreshResult = await refreshTokensViaBrowser();
+    if (refreshResult.ok) {
+      const refreshed = extractGraphToken();
+      if (refreshed) {
+        return ok(refreshed.token);
+      }
+    } else {
+      refreshFailure = refreshResult.error;
+    }
+  }
+
+  const existing = extractGraphToken();
+  if (!existing) {
+    if (refreshFailure) return err(refreshFailure);
+    return err(createError(
+      ErrorCode.AUTH_EXPIRED,
+      'ACTION REQUIRED: Microsoft Graph token expired or unavailable and automatic refresh failed. You MUST call teams_login to re-authenticate before retrying.',
+    ));
+  }
+
+  return ok(existing.token);
 }
 
 /**

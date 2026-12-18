@@ -10,11 +10,13 @@ import {
   CHATSVC_API,
   CALENDAR_API,
   CSA_API,
+  CHROME_USER_AGENT,
   getTeamsHeaders,
   getBearerHeaders,
   getSkypeAuthHeaders,
   getCsaHeaders,
   getMessagingHeaders,
+  withChromeUserAgent,
 } from './api-config.js';
 
 describe('DEFAULT_TEAMS_BASE_URL', () => {
@@ -171,6 +173,27 @@ describe('CSA_API', () => {
   });
 });
 
+describe('CHROME_USER_AGENT', () => {
+  it('looks like desktop Chrome, not Node', () => {
+    expect(CHROME_USER_AGENT).toContain('Chrome/159.0.0.0');
+    expect(CHROME_USER_AGENT).not.toContain('HeadlessChrome');
+    expect(CHROME_USER_AGENT).not.toMatch(/\bnode\b/i);
+  });
+});
+
+describe('withChromeUserAgent', () => {
+  it('sets the Chrome user-agent when missing', () => {
+    const headers = withChromeUserAgent({ Accept: 'application/json' });
+    expect(headers.get('user-agent')).toBe(CHROME_USER_AGENT);
+    expect(headers.get('accept')).toBe('application/json');
+  });
+
+  it('keeps a caller-supplied user-agent', () => {
+    const headers = withChromeUserAgent({ 'User-Agent': 'custom-agent' });
+    expect(headers.get('user-agent')).toBe('custom-agent');
+  });
+});
+
 describe('getTeamsHeaders', () => {
   it('returns headers with content-type and origin', () => {
     const headers = getTeamsHeaders();
@@ -179,6 +202,7 @@ describe('getTeamsHeaders', () => {
     expect(headers['Accept']).toBe('application/json');
     expect(headers['Origin']).toBe(DEFAULT_TEAMS_BASE_URL);
     expect(headers['Referer']).toBe(`${DEFAULT_TEAMS_BASE_URL}/`);
+    expect(headers['User-Agent']).toBe(CHROME_USER_AGENT);
   });
 
   it('uses custom baseUrl for origin and referer', () => {

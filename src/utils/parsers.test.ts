@@ -21,6 +21,7 @@ import {
   parsePeopleResults,
   parseEmailResult,
   parseEmailSearchResults,
+  translateSearchQuery,
   classifyEmailType,
   extractObjectId,
   buildOneOnOneConversationId,
@@ -583,6 +584,46 @@ describe('parseSearchResults', () => {
     
     const { results } = parseSearchResults(entitySets);
     expect(results).toHaveLength(1);
+  });
+});
+
+describe('translateSearchQuery', () => {
+  const exclusion =
+    'NOT (Extension_SkypeSpaces_ConversationPost_Extension_ThreadType_String:(topic OR space))';
+
+  it('passes queries without pseudo-operators through unchanged', () => {
+    const result = translateSearchQuery('sent:2026-09-04 budget');
+
+    expect(result).toEqual({
+      queryString: 'sent:2026-09-04 budget',
+      displayQueryString: 'sent:2026-09-04 budget',
+    });
+  });
+
+  it('rewrites is:Messages into the channel exclusion and OneToOne filter', () => {
+    const result = translateSearchQuery('sent:2026-09-04 is:Messages');
+
+    expect(result.queryString).toBe(`(sent:2026-09-04) AND ${exclusion}`);
+    expect(result.displayQueryString).toBe('sent:2026-09-04 is:Messages');
+    expect(result.filter).toEqual({ Term: { ConversationType: 'OneToOne' } });
+  });
+
+  it('handles is:Messages anywhere in the query and ignores case', () => {
+    expect(translateSearchQuery('is:messages budget').queryString).toBe(
+      `(budget) AND ${exclusion}`
+    );
+    expect(translateSearchQuery('from:alice IS:MESSAGES sent:today').queryString).toBe(
+      `(from:alice sent:today) AND ${exclusion}`
+    );
+  });
+
+  it('emits only the exclusion when is:Messages is the whole query', () => {
+    expect(translateSearchQuery('is:Messages').queryString).toBe(exclusion);
+  });
+
+  it('does not treat is:Meetings or other tokens as is:Messages', () => {
+    expect(translateSearchQuery('is:Meetings sent:today').filter).toBeUndefined();
+    expect(translateSearchQuery('this:Messages').filter).toBeUndefined();
   });
 });
 

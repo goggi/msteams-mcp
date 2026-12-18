@@ -11,6 +11,8 @@
  *   msteams search "query"                # Search for messages (shortcut)
  *   msteams teams_search --query "q"      # Generic tool call
  *   msteams --json                        # Output as JSON
+ *   msteams teams_list_chats --browser    # Make the API requests through Chrome
+ *   msteams copilot_chat "prompt" --stream  # Print the Copilot reply as it arrives
  *
  * Usage (from the repo):
  *   npm run cli -- search "query"
@@ -21,6 +23,11 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from './server.js';
+import { setLogLevel } from './utils/logger.js';
+import { closeRequestTransport, setRequestTransport } from './utils/transport.js';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
 
 // Shortcuts map command names to tool names and parameter mappings
 const SHORTCUTS: Record<string, { tool: string; primaryArg?: string }> = {
@@ -42,6 +49,9 @@ const SHORTCUTS: Record<string, { tool: string; primaryArg?: string }> = {
   markread: { tool: 'teams_mark_read' },
   activity: { tool: 'teams_get_activity' },
   message: { tool: 'teams_get_message' },
+  copilot_login: { tool: 'copilot_login' },
+  copilot_chat: { tool: 'copilot_chat', primaryArg: 'prompt' },
+  copilot_status: { tool: 'copilot_status' },
 };
 
 // Map CLI flags to tool parameter names
@@ -61,6 +71,9 @@ const FLAG_MAPPINGS: Record<string, string> = {
   '--userIds': 'userIds',
   '--topic': 'topic',
   '--markRead': 'markRead',
+  '--prompt': 'prompt',
+  '--mode': 'mode',
+  '--conversation': 'conversationId',
 };
 
 interface ParsedArgs {
@@ -69,16 +82,34 @@ interface ParsedArgs {
   primaryArg: string | null;
   args: Record<string, unknown>;
   json: boolean;
+  /** Print streamed progress text (Copilot replies) as it arrives; ignored with --json. */
+  stream: boolean;
+  /** Make every API request through the installed Chrome instead of Node. */
+  browser: boolean;
 }
 
-function parseArgs(): ParsedArgs {
-  const args = process.argv.slice(2);
+/** Flags that take no value. */
+const BOOLEAN_FLAGS = new Set(['--json', '--stream']);
+
+function applyBooleanFlag(result: ParsedArgs, arg: string): void {
+  if (arg === '--json') result.json = true;
+  else if (arg === '--stream') result.stream = true;
+}
+
+export function parseArgs(): ParsedArgs {
+  const args = process.argv.slice(2).flatMap((arg, index, input) =>
+    arg === '--browser' && !['true', 'false'].includes(input[index + 1])
+      ? [arg, 'true']
+      : [arg]
+  );
   const result: ParsedArgs = {
     command: 'list',
     toolName: null,
     primaryArg: null,
     args: {},
     json: false,
+    stream: false,
+    browser: false,
   };
 
   let i = 0;
@@ -87,8 +118,8 @@ function parseArgs(): ParsedArgs {
   while (i < args.length) {
     const arg = args[i];
     
-    if (arg === '--json') {
-      result.json = true;
+    if (BOOLEAN_FLAGS.has(arg)) {
+      applyBooleanFlag(result, arg);
       i++;
       continue;
     }
@@ -121,12 +152,14 @@ function parseArgs(): ParsedArgs {
         i++;
         break;
       }
-      // Skip --flag and its value
-      i += 2;
+      // Skip --flag and its value (boolean flags have none)
+      i += BOOLEAN_FLAGS.has(arg) ? 1 : 2;
     }
   } else if (result.command !== 'list') {
     // Treat as a tool name (add teams_ prefix if not present)
-    result.toolName = result.command.startsWith('teams_') 
+    result.toolName = result.command.startsWith('teams_')
+      || result.command.startsWith('copilot_')
+      || result.command.startsWith('outlook_')
       ? result.command 
       : `teams_${result.command}`;
   }
@@ -135,8 +168,8 @@ function parseArgs(): ParsedArgs {
   for (let j = 0; j < args.length; j++) {
     const arg = args[j];
     
-    if (arg === '--json') {
-      result.json = true;
+    if (BOOLEAN_FLAGS.has(arg)) {
+      applyBooleanFlag(result, arg);
       continue;
     }
     
@@ -163,6 +196,12 @@ function parseArgs(): ParsedArgs {
       result.args[key] = value;
       j++;  // Skip the value
     }
+  }
+
+  // --browser selects the request transport; it is not a tool argument.
+  if (Object.hasOwn(result.args, 'browser')) {
+    result.browser = result.args.browser === true;
+    delete result.args.browser;
   }
 
   return result;
@@ -254,7 +293,8 @@ async function callTool(
   client: Client,
   toolName: string,
   args: Record<string, unknown>,
-  json: boolean
+  json: boolean,
+  stream = false
 ): Promise<void> {
   // Verify the tool exists
   const tools = await client.listTools();
@@ -277,13 +317,35 @@ async function callTool(
     }
   }
 
-  // Login tool needs a longer timeout for MFA flows
-  const timeout = toolName === 'teams_login' ? 5 * 60 * 1000 : undefined; // 5 minutes for login
-  const result = await client.callTool({ name: toolName, arguments: args }, undefined, { timeout });
+  const timeout = timeoutForTool(toolName);
+  // Streaming would break --json's single JSON document on stdout, so it is human output only.
+  let streamed = '';
+  const onprogress = stream && !json
+    ? (progress: { message?: string }) => {
+      if (!progress.message) return;
+      streamed += progress.message;
+      process.stdout.write(progress.message);
+    }
+    : undefined;
+  const result = await client.callTool({ name: toolName, arguments: args }, undefined, { timeout, onprogress });
 
   if (json) {
     console.log(JSON.stringify(result, null, 2));
     return;
+  }
+
+  if (streamed) {
+    process.stdout.write('\n');
+    const text = (result.content as Array<{ type: string; text?: string }>).find(c => c.type === 'text')?.text;
+    try {
+      const response = JSON.parse(text ?? '') as Record<string, unknown>;
+      if (response.success === true && response.text === streamed) {
+        log('\n✅ Success (streamed)');
+        if (typeof response.conversationId === 'string') log(`Conversation: ${response.conversationId} (continue with --conversation)`);
+        return;
+      }
+    } catch { /* fall through to the full response */ }
+    log('\n⚠️  The final reply differs from the streamed text; the final response follows.');
   }
 
   // Pretty-print the result
@@ -301,6 +363,16 @@ async function callTool(
   } else {
     log('(No text content in response)');
   }
+}
+
+/** MCP call deadlines for tools that can legitimately wait on a browser. */
+export function timeoutForTool(toolName: string): number | undefined {
+  // Login tools need longer timeouts for MFA flows. Silent auth renewal can
+  // include three 10-second HTTP calls plus headless navigation/token polling.
+  if (toolName === 'teams_login') return 5 * 60 * 1000;
+  if (toolName === 'teams_refresh_auth') return 2 * 60 * 1000;
+  if (toolName === 'copilot_login' || toolName === 'copilot_chat') return 6 * 60 * 1000;
+  return undefined;
 }
 
 /**
@@ -387,6 +459,20 @@ function printMessagesList(messages: unknown[]): void {
   
   for (const msg of messages) {
     const m = msg as Record<string, unknown>;
+    if ('subject' in m || 'receivedDateTime' in m) {
+      const fromObj = m.from as Record<string, unknown> | undefined;
+      const fromLabel = fromObj?.name || fromObj?.email || 'Unknown';
+      const time = m.receivedDateTime ? new Date(m.receivedDateTime as string).toLocaleString() : '';
+      const readBadge = m.isRead === false ? '[UNREAD] ' : '';
+      const preview = String(m.preview ?? m.body ?? '').substring(0, 120).replace(/\n/g, ' ');
+      log(`📧 ${readBadge}${m.subject || '(No subject)'}`);
+      log(`   From: ${fromLabel} - ${time}`);
+      if (preview) log(`   ${preview}${String(m.preview ?? m.body ?? '').length > 120 ? '...' : ''}`);
+      if (m.id) log(`   ID: ${m.id}`);
+      log('');
+      continue;
+    }
+
     const preview = String(m.content ?? '').substring(0, 100).replace(/\n/g, ' ');
     const sender = (m.sender as Record<string, unknown>)?.displayName || 
                    (m.sender as Record<string, unknown>)?.mri || 'Unknown';
@@ -482,12 +568,21 @@ function extractSenderName(sender: unknown): string | null {
 
 async function main(): Promise<void> {
   const parsed = parseArgs();
-  
+
+  // Keep stdout strictly valid JSON in --json mode (logger.info writes to stdout).
+  if (parsed.json) {
+    setLogLevel('warn');
+  }
+
   if (!parsed.json) {
     console.log('\n💬 Teams MCP CLI');
     console.log('================');
   }
   
+  if (parsed.browser) {
+    setRequestTransport('browser');
+  }
+
   let cleanup: (() => Promise<void>) | null = null;
   
   try {
@@ -501,10 +596,10 @@ async function main(): Promise<void> {
     if (parsed.command === 'list' || !parsed.toolName) {
       await listTools(client, parsed.json);
     } else {
-      await callTool(client, parsed.toolName, parsed.args, parsed.json);
+      await callTool(client, parsed.toolName, parsed.args, parsed.json, parsed.stream);
     }
     
-    if (!parsed.json) {
+    if (!parsed.json && !process.exitCode) {
       logSection('Complete');
       log('Done.');
     }
@@ -520,7 +615,10 @@ async function main(): Promise<void> {
     if (cleanup) {
       await cleanup();
     }
+    await closeRequestTransport();
   }
 }
 
-main();
+if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
+  main();
+}

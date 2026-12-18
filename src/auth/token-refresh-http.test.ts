@@ -21,6 +21,7 @@ vi.mock('./token-extractor.js', () => ({
 
 import { refreshTokensViaHttp } from './token-refresh-http.js';
 import { readSessionState, writeSessionState, getTeamsOrigin } from './session-store.js';
+import { CHROME_USER_AGENT } from '../utils/api-config.js';
 import { clearTokenCache } from './token-extractor.js';
 import type { SessionState } from './session-store.js';
 
@@ -113,6 +114,7 @@ function makeMockSessionState(): SessionState {
           makeAccessTokenEntry('substrate.office.com', 'https://substrate.office.com/.default'),
           makeAccessTokenEntry('api.spaces.skype.com', 'https://api.spaces.skype.com/.default'),
           makeAccessTokenEntry('chatsvcagg.teams.microsoft.com', 'https://chatsvcagg.teams.microsoft.com/.default'),
+          makeAccessTokenEntry('graph.microsoft.com', 'https://graph.microsoft.com/.default'),
         ],
       },
     ],
@@ -210,7 +212,7 @@ describe('refreshTokensViaHttp', () => {
 
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.value.tokensRefreshed).toBe(3);
+      expect(result.value.tokensRefreshed).toBe(4);
       expect(result.value.skypeTokenRefreshed).toBe(true);
       expect(result.value.refreshTokenRotated).toBe(true);
     }
@@ -221,8 +223,11 @@ describe('refreshTokensViaHttp', () => {
     // Verify token cache was cleared
     expect(clearTokenCache).toHaveBeenCalledOnce();
 
-    // Verify fetch was called 4 times (3 token refreshes + 1 skype exchange)
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(4);
+    // Verify fetch was called 5 times (4 token refreshes + 1 skype exchange)
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(5);
+    for (const call of vi.mocked(fetch).mock.calls) {
+      expect(new Headers(call[1]?.headers).get('user-agent')).toBe(CHROME_USER_AGENT);
+    }
   });
 
   it('updates skypetoken_asm cookies in session state', async () => {
@@ -313,8 +318,8 @@ describe('refreshTokensViaHttp', () => {
 
     expect(result.ok).toBe(true);
     if (result.ok) {
-      // 2 of 3 scopes succeeded (first one failed with network error)
-      expect(result.value.tokensRefreshed).toBe(2);
+      // 3 of 4 scopes succeeded (first one failed with network error)
+      expect(result.value.tokensRefreshed).toBe(3);
     }
   });
 
@@ -341,7 +346,7 @@ describe('refreshTokensViaHttp', () => {
     // Should still succeed — skype token failure is non-fatal
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.value.tokensRefreshed).toBe(3);
+      expect(result.value.tokensRefreshed).toBe(4);
       expect(result.value.skypeTokenRefreshed).toBe(false);
     }
   });

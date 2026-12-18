@@ -10,6 +10,7 @@ import {
   type McpError,
 } from '../types/errors.js';
 import { type Result, ok, err } from '../types/result.js';
+import { getRequestTransport, transportFetch } from './transport.js';
 
 /** Options for HTTP requests. */
 export interface HttpOptions extends Omit<RequestInit, 'signal'> {
@@ -47,6 +48,8 @@ export async function httpRequest<T = unknown>(
     retryMaxDelayMs = 10000,
     ...fetchOptions
   } = options;
+  const browserWrite = getRequestTransport() === 'browser'
+    && !['GET', 'HEAD', 'OPTIONS'].includes((fetchOptions.method ?? 'GET').toUpperCase());
 
   // Check rate limit state
   if (rateLimitedUntil && Date.now() < rateLimitedUntil) {
@@ -80,6 +83,17 @@ export async function httpRequest<T = unknown>(
         return result;
       }
 
+      // A timeout, inaccessible response, or server error can arrive after
+      // a write took effect. An explicit rate-limit response is a rejection.
+      if (browserWrite && result.error.code !== ErrorCode.RATE_LIMITED) {
+        return err({
+          ...result.error,
+          retryable: false,
+          message: `${result.error.message}. The operation may have completed. Check its result before retrying.`,
+          suggestions: ['Check whether the operation completed before retrying.'],
+        });
+      }
+
       // Don't retry on last attempt
       if (attempt === maxRetries) {
         return result;
@@ -102,7 +116,7 @@ export async function httpRequest<T = unknown>(
         { retryable: false }
       );
       
-      if (attempt === maxRetries) {
+      if (browserWrite || attempt === maxRetries) {
         return err(lastError);
       }
     }
@@ -123,7 +137,7 @@ async function fetchWithTimeout<T>(
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(url, {
+    const response = await transportFetch(url, {
       ...options,
       signal: controller.signal,
     });
@@ -173,7 +187,8 @@ async function fetchWithTimeout<T>(
 
       if (error.message.includes('ECONNRESET') || 
           error.message.includes('ETIMEDOUT') ||
-          error.message.includes('ENOTFOUND')) {
+          error.message.includes('ENOTFOUND') ||
+          error.message.includes('Failed to fetch in Chrome')) {
         return err(createError(
           ErrorCode.NETWORK_ERROR,
           error.message,

@@ -93,6 +93,13 @@ export interface SubstrateTokenInfo {
   expiry: Date;
 }
 
+/** Microsoft Graph token (for Outlook Mail and Graph APIs). */
+export interface GraphTokenInfo {
+  token: string;
+  expiry: Date;
+  scopes: string;
+}
+
 /** Teams chat API token (for chatsvc). */
 export interface TeamsTokenInfo {
   token: string;
@@ -218,11 +225,106 @@ export function getSubstrateTokenStatus(): {
   };
 }
 
+/**
+ * Extracts a valid Microsoft Graph access token from session state.
+ * Prefers tokens with Mail.Read or Mail.ReadWrite scopes, then longest expiry.
+ */
+export function extractGraphToken(state?: SessionState): GraphTokenInfo | null {
+  return withLocalStorage(state, (localStorage) => {
+    let bestMailToken: GraphTokenInfo | null = null;
+    let bestAnyToken: GraphTokenInfo | null = null;
+
+    for (const item of localStorage) {
+      try {
+        const entry = JSON.parse(item.value);
+        const target = entry.target as string | undefined;
+        if (!target?.includes('graph.microsoft.com')) continue;
+        if (!isJwtToken(entry.secret)) continue;
+
+        const payload = decodeJwtPayload(entry.secret);
+        if (!payload?.exp || typeof payload.exp !== 'number') continue;
+
+        const aud = typeof payload.aud === 'string' ? payload.aud : '';
+        if (aud && !aud.includes('graph.microsoft.com') && aud !== '00000003-0000-0000-c000-000000000000') {
+          continue;
+        }
+
+        const expiry = new Date(payload.exp * 1000);
+        if (expiry.getTime() <= Date.now()) continue;
+
+        const scopes = typeof payload.scp === 'string' ? payload.scp : target;
+        const candidate: GraphTokenInfo = { token: entry.secret, expiry, scopes };
+        const hasMailScope = /\bMail\.Read(?:Write)?\b/i.test(scopes);
+
+        if (hasMailScope) {
+          if (!bestMailToken || expiry.getTime() > bestMailToken.expiry.getTime()) {
+            bestMailToken = candidate;
+          }
+        } else if (!bestAnyToken || expiry.getTime() > bestAnyToken.expiry.getTime()) {
+          bestAnyToken = candidate;
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    return bestMailToken ?? bestAnyToken;
+  });
+}
+
+/**
+ * Gets Microsoft Graph token status for diagnostics.
+ */
+export function getGraphTokenStatus(state?: SessionState): {
+  hasToken: boolean;
+  expiresAt?: string;
+  minutesRemaining?: number;
+  hasMailRead?: boolean;
+} {
+  const extracted = extractGraphToken(state);
+  if (!extracted) {
+    return { hasToken: false };
+  }
+
+  const now = Date.now();
+  const expiryMs = extracted.expiry.getTime();
+
+  return {
+    hasToken: expiryMs > now,
+    expiresAt: extracted.expiry.toISOString(),
+    minutesRemaining: Math.max(0, Math.round((expiryMs - now) / 1000 / 60)),
+    hasMailRead: /\bMail\.Read(?:Write)?\b/i.test(extracted.scopes),
+  };
+}
+
 /** Candidate token found during extraction. */
 interface TokenCandidate {
   token: string;
   expiry: Date;
   userMri?: string;
+}
+
+/**
+ * Checks whether a cookie domain belongs to a trusted commercial Teams host.
+ * Cookie domains may have one leading dot and may target a subdomain, but must
+ * otherwise be a well-formed hostname under one of the supported roots.
+ */
+function isTrustedTeamsCookieDomain(domain: string | undefined): boolean {
+  if (typeof domain !== 'string' || domain.length === 0) return false;
+
+  const normalized = domain.startsWith('.') ? domain.slice(1) : domain;
+  if (normalized.length === 0 || normalized.startsWith('.')) return false;
+
+  const labels = normalized.toLowerCase().split('.');
+  if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) {
+    return false;
+  }
+
+  const hostname = labels.join('.');
+  return hostname === 'teams.microsoft.com'
+    || hostname === 'teams.cloud.microsoft'
+    || hostname.endsWith('.teams.microsoft.com')
+    || hostname.endsWith('.teams.cloud.microsoft');
 }
 
 /**
@@ -529,7 +631,7 @@ export function extractMessageAuth(state?: SessionState): MessageAuthInfo | null
   if (!sessionState) return null;
 
   const cookies = sessionState.cookies ?? [];
-  const teamsCookies = cookies.filter(c => c.domain?.includes('teams.microsoft.com'));
+  const teamsCookies = cookies.filter(c => isTrustedTeamsCookieDomain(c.domain));
 
   // Extract the two required cookies
   const skypeToken = teamsCookies.find(c => c.name === 'skypetoken_asm')?.value ?? null;
@@ -568,7 +670,7 @@ export function getMessageAuthStatus(): {
 
   const cookies = sessionState.cookies ?? [];
   const skypeToken = cookies.find(
-    c => c.domain?.includes('teams.microsoft.com') && c.name === 'skypetoken_asm'
+    c => isTrustedTeamsCookieDomain(c.domain) && c.name === 'skypetoken_asm'
   )?.value;
 
   if (!skypeToken) {

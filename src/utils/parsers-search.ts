@@ -8,6 +8,49 @@ import { extractLinks, stripHtml } from './parsers-html.js';
 import { extractMessageTimestamp, buildMessageLink, type LinkContext } from './parsers-identifiers.js';
 
 /**
+ * Query-string exclusion the Teams web client adds for the "Messages" scope.
+ * Channel posts carry ThreadType "topic" or "space"; chats and meetings do not.
+ */
+const MESSAGES_SCOPE_EXCLUSION =
+  'NOT (Extension_SkypeSpaces_ConversationPost_Extension_ThreadType_String:(topic OR space))';
+
+/** Substrate query fields derived from a user search string. */
+export interface TranslatedSearchQuery {
+  /** Query string sent to Substrate. */
+  queryString: string;
+  /** Query string echoed back to the user (unchanged input). */
+  displayQueryString: string;
+  /** Optional entity-request filter block. */
+  filter?: Record<string, unknown>;
+}
+
+/**
+ * Translates client-side pseudo-operators that Substrate does not understand.
+ *
+ * `is:Messages` is not a KQL operator; the Teams web client removes it and
+ * instead excludes channel thread types in the query string and applies a
+ * ConversationType filter. Passing it through verbatim matches nothing.
+ * Other input is returned unchanged.
+ */
+export function translateSearchQuery(query: string): TranslatedSearchQuery {
+  const isMessages = /(^|\s)is:messages(?=\s|$)/i;
+  if (!isMessages.test(query)) {
+    return { queryString: query, displayQueryString: query };
+  }
+
+  const remainder = query.replace(isMessages, ' ').replace(/\s+/g, ' ').trim();
+  const queryString = remainder
+    ? `(${remainder}) AND ${MESSAGES_SCOPE_EXCLUSION}`
+    : MESSAGES_SCOPE_EXCLUSION;
+
+  return {
+    queryString,
+    displayQueryString: query,
+    filter: { Term: { ConversationType: 'OneToOne' } },
+  };
+}
+
+/**
  * Parses a v2 query result item into a search result.
  */
 export function parseV2Result(item: Record<string, unknown>, linkContext?: LinkContext): TeamsSearchResult | null {

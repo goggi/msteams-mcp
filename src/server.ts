@@ -197,7 +197,23 @@ export class TeamsServer implements ITeamsServer {
    * Checks if a tool is an auth-related tool (login/status) that shouldn't trigger auto-login.
    */
   private isAuthTool(name: string): boolean {
-    return TeamsServer.AUTH_TOOL_NAMES.has(name);
+    return TeamsServer.AUTH_TOOL_NAMES.has(name) || name.startsWith('copilot_');
+  }
+
+  private isCopilotTool(name: string): boolean {
+    return name.startsWith('copilot_');
+  }
+
+  private formatCopilotError(error: McpError) {
+    const message = error.code === ErrorCode.AUTH_REQUIRED ? 'Copilot authentication is required.'
+      : error.code === ErrorCode.AUTH_EXPIRED ? 'Copilot session expired.'
+      : error.code === ErrorCode.TIMEOUT ? 'Copilot request timed out.'
+      : error.code === ErrorCode.UNKNOWN && error.message.includes('Node 22') ? 'Copilot requires Node 22 or newer with native WebSocket support.'
+      : 'Copilot request failed.';
+    return this.formatError(createError(error.code, message, {
+      retryable: error.code === ErrorCode.TIMEOUT,
+      suggestions: ['Call copilot_login, then retry the Copilot request.'],
+    }));
   }
 
   /** Deduplicates concurrent auto-login attempts. */
@@ -392,15 +408,28 @@ export class TeamsServer implements ITeamsServer {
     });
 
     // Handle tool calls (with auto-login retry for auth errors)
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
+      const progressToken = request.params._meta?.progressToken;
 
       try {
         const ctx: ToolContext = { server: this };
+        if (progressToken !== undefined) {
+          ctx.reportProgress = (progress, message) => {
+            extra.sendNotification({
+              method: 'notifications/progress',
+              params: { progressToken, progress, ...(message === undefined ? {} : { message }) },
+            }).catch(() => { /* progress is best effort */ });
+          };
+        }
         const result = await invokeTool(name, args, ctx);
 
         if (result.success) {
           return this.formatSuccess(result.data);
+        }
+
+        if (this.isCopilotTool(name)) {
+          return this.formatCopilotError(result.error);
         }
 
         // Auto-login retry for auth errors (skip for login/status tools themselves)
@@ -434,6 +463,13 @@ export class TeamsServer implements ITeamsServer {
 
         return this.formatError(result.error);
       } catch (error) {
+        if (this.isCopilotTool(name)) {
+          return this.formatError(createError(
+            ErrorCode.UNKNOWN,
+            'Copilot request failed.',
+            { retryable: false, suggestions: ['Call copilot_login, then retry the Copilot request.'] }
+          ));
+        }
         const message = error instanceof Error ? error.message : String(error);
 
         return this.formatError(createError(

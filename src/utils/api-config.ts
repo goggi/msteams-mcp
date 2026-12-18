@@ -19,6 +19,33 @@ export const DEFAULT_TEAMS_BASE_URL = 'https://teams.microsoft.com';
 /** Default Substrate base URL (commercial cloud). */
 export const DEFAULT_SUBSTRATE_BASE_URL = 'https://substrate.office.com';
 
+/** Microsoft Graph v1.0 base URL. */
+export const DEFAULT_GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Microsoft Graph Mail API
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const GRAPH_MAIL_API = {
+  baseUrl: DEFAULT_GRAPH_BASE_URL,
+  folders: `${DEFAULT_GRAPH_BASE_URL}/me/mailFolders`,
+  messages: `${DEFAULT_GRAPH_BASE_URL}/me/messages`,
+  folderMessages: (folderId: string) =>
+    `${DEFAULT_GRAPH_BASE_URL}/me/mailFolders/${encodeURIComponent(folderId)}/messages`,
+  message: (messageId: string) =>
+    `${DEFAULT_GRAPH_BASE_URL}/me/messages/${encodeURIComponent(messageId)}`,
+  attachments: (messageId: string) =>
+    `${DEFAULT_GRAPH_BASE_URL}/me/messages/${encodeURIComponent(messageId)}/attachments`,
+} as const;
+
+export const GRAPH_CALENDAR_API = {
+  calendarView: `${DEFAULT_GRAPH_BASE_URL}/me/calendarView`,
+  event: (eventId: string) =>
+    `${DEFAULT_GRAPH_BASE_URL}/me/events/${encodeURIComponent(eventId)}`,
+  eventAction: (eventId: string, action: 'accept' | 'decline' | 'tentativelyAccept') =>
+    `${DEFAULT_GRAPH_BASE_URL}/me/events/${encodeURIComponent(eventId)}/${action}`,
+} as const;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Substrate API
 // ─────────────────────────────────────────────────────────────────────────────
@@ -206,6 +233,32 @@ export const CSA_API = {
 // Request Headers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Desktop Chrome user-agent.
+ *
+ * Login uses a real browser, but later API calls are plain Node fetch.
+ * Node sends `User-Agent: node` when the header is absent. This is the
+ * reduced UA headed Chrome 159 sends, with the OS token for this process.
+ */
+export const CHROME_USER_AGENT = buildChromeUserAgent();
+
+function buildChromeUserAgent(platform = process.platform): string {
+  const osToken =
+    platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
+    : platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7'
+    : 'X11; Linux x86_64';
+  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36`;
+}
+
+/** Adds the Chrome user-agent unless the caller already set one. */
+export function withChromeUserAgent(headers?: HeadersInit): Headers {
+  const merged = new Headers(headers);
+  if (!merged.has('user-agent')) {
+    merged.set('user-agent', CHROME_USER_AGENT);
+  }
+  return merged;
+}
+
 /** Common request headers for Teams API calls. */
 export function getTeamsHeaders(baseUrl = DEFAULT_TEAMS_BASE_URL): Record<string, string> {
   return {
@@ -213,6 +266,7 @@ export function getTeamsHeaders(baseUrl = DEFAULT_TEAMS_BASE_URL): Record<string
     'Accept': 'application/json',
     'Origin': baseUrl,
     'Referer': `${baseUrl}/`,
+    'User-Agent': CHROME_USER_AGENT,
   };
 }
 

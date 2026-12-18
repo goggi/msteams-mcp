@@ -37,11 +37,14 @@ export interface BrowserManager {
 export interface CreateBrowserOptions {
   headless?: boolean;
   viewport?: { width: number; height: number };
+  /** Recover stale profile locks. Copilot sets false to protect a live browser. */
+  recoverProfileLock?: boolean;
 }
 
 const DEFAULT_OPTIONS: Required<CreateBrowserOptions> = {
   headless: true,
   viewport: { width: 1280, height: 800 },
+  recoverProfileLock: true,
 };
 
 /**
@@ -168,8 +171,9 @@ export async function createBrowserContext(
 
   const channel = getBrowserChannel();
 
-  // Clean up any stale lock files before attempting to launch
-  cleanupStaleSingletonLock();
+  // Teams retains the historical stale-lock recovery behavior. Callers such
+  // as Copilot can disable it when another browser may own this profile.
+  if (opts.recoverProfileLock) cleanupStaleSingletonLock();
 
   const launchBrowser = async (): Promise<BrowserManager> => {
     const context = await chromium.launchPersistentContext(BROWSER_PROFILE_DIR, {
@@ -197,7 +201,7 @@ export async function createBrowserContext(
     const errorMessage = error instanceof Error ? error.message : String(error);
     
     // Check if this is a profile lock error and try to recover
-    if (errorMessage.includes('ProcessSingleton') || errorMessage.includes('SingletonLock')) {
+    if (opts.recoverProfileLock && (errorMessage.includes('ProcessSingleton') || errorMessage.includes('SingletonLock'))) {
       log.warn('browser', 'Profile lock detected, attempting to clean up and retry...');
       
       // Force remove the lock file and retry once
@@ -210,6 +214,10 @@ export async function createBrowserContext(
       } catch (cleanupError) {
         log.error('browser', `Failed to clean up SingletonLock: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
       }
+    }
+
+    if (!opts.recoverProfileLock && (errorMessage.includes('ProcessSingleton') || errorMessage.includes('SingletonLock'))) {
+      throw new Error('Browser profile is busy. Close the other browser session and retry.');
     }
 
     const browserName = channel === 'msedge' ? 'Microsoft Edge' : 'Google Chrome';
@@ -241,8 +249,24 @@ export async function closeBrowser(
   manager: BrowserManager,
   saveSession: boolean = true
 ): Promise<void> {
+  let cleanupError: unknown;
+
   if (saveSession) {
-    await saveSessionState(manager.context);
+    try {
+      await saveSessionState(manager.context);
+    } catch (error) {
+      cleanupError = error;
+    }
   }
-  await manager.context.close();
+
+  try {
+    await manager.context.close();
+  } catch (error) {
+    // Preserve a session-capture failure if both cleanup steps fail.
+    cleanupError ??= error;
+  }
+
+  if (cleanupError) {
+    throw cleanupError;
+  }
 }

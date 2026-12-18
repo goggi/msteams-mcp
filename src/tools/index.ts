@@ -17,6 +17,11 @@ export type { TeamsServer };
 export interface ToolContext {
   /** Reference to the server for browser operations. */
   server: TeamsServer;
+  /**
+   * Sends an MCP progress notification. Present only when the client asked
+   * for progress (a `progressToken` in the request's `_meta`).
+   */
+  reportProgress?: (progress: number, message?: string) => void;
 }
 
 /** Result returned by tool handlers. */
@@ -70,4 +75,6 @@ export * from './auth-tools.js';
 export * from './meeting-tools.js';
 export * from './file-tools.js';
 export * from './tag-tools.js';
+export * from './copilot-tools.js';
+export * from './outlook-tools.js';
 export * from './registry.js';

@@ -3,7 +3,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { CHROME_USER_AGENT } from './api-config.js';
 import { httpRequest, clearRateLimitState } from './http.js';
+import * as transport from './transport.js';
 
 describe('httpRequest', () => {
   beforeEach(() => {
@@ -13,6 +15,7 @@ describe('httpRequest', () => {
   });
 
   afterEach(() => {
+    transport.setRequestTransport('direct');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -32,6 +35,22 @@ describe('httpRequest', () => {
       expect(result.value.status).toBe(200);
       expect(result.value.data).toEqual({ ok: true });
     }
+
+    const init = vi.mocked(fetch).mock.calls[0]?.[1];
+    expect(new Headers(init?.headers).get('user-agent')).toBe(CHROME_USER_AGENT);
+  });
+
+  it('keeps a caller-supplied user-agent', async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+
+    await httpRequest('https://api.example.com/data', {
+      headers: { 'User-Agent': 'custom-agent' },
+    });
+
+    const init = vi.mocked(fetch).mock.calls[0]?.[1];
+    expect(new Headers(init?.headers).get('user-agent')).toBe('custom-agent');
   });
 
   it('returns error on HTTP 400', async () => {
@@ -170,6 +189,49 @@ describe('httpRequest', () => {
 
     expect(result.ok).toBe(true);
     expect(attempts).toBe(3);
+  });
+
+  it.each([
+    ['POST', 'NETWORK_ERROR', new TypeError('Failed to fetch in Chrome: network error')],
+    ['PATCH', 'TIMEOUT', new DOMException('Aborted', 'AbortError')],
+    ['DELETE', 'API_ERROR', new Response('Bad Gateway', { status: 502 })],
+  ])('does not retry a browser %s after an ambiguous %s', async (method, code, failure) => {
+    transport.setRequestTransport('browser');
+    const attempt = vi.spyOn(transport, 'transportFetch');
+    if (failure instanceof Response) attempt.mockResolvedValue(failure);
+    else attempt.mockRejectedValue(failure);
+
+    const result = await httpRequest('https://api.example.com/data', { method, retryBaseDelayMs: 1 });
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code, retryable: false, message: expect.stringContaining('operation may have completed') },
+    });
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('can retry a browser write after an explicit rate-limit response', async () => {
+    transport.setRequestTransport('browser');
+    const attempt = vi.spyOn(transport, 'transportFetch')
+      .mockResolvedValueOnce(new Response('Rate Limited', { status: 429 }))
+      .mockResolvedValueOnce(new Response('Created', { status: 201 }));
+
+    const result = await httpRequest('https://api.example.com/data', { method: 'POST', retryBaseDelayMs: 1 });
+
+    expect(result).toMatchObject({ ok: true, value: { status: 201 } });
+    expect(attempt).toHaveBeenCalledTimes(2);
+  });
+
+  it('still retries browser reads after an inaccessible response', async () => {
+    transport.setRequestTransport('browser');
+    const attempt = vi.spyOn(transport, 'transportFetch')
+      .mockRejectedValueOnce(new TypeError('Failed to fetch in Chrome: network error'))
+      .mockResolvedValueOnce(new Response('OK', { status: 200 }));
+
+    const result = await httpRequest('https://api.example.com/data', { retryBaseDelayMs: 1 });
+
+    expect(result.ok).toBe(true);
+    expect(attempt).toHaveBeenCalledTimes(2);
   });
 
   it('does not retry on non-retryable errors like 400', async () => {

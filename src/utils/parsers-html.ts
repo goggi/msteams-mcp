@@ -73,6 +73,20 @@ export function htmlToText(html: string): string {
   return convertRichText(html.replace(/\r?\n/g, ' '));
 }
 
+/**
+ * Converts Outlook HTML email bodies into readable plain text.
+ * Removes non-content blocks (<head>, <style>, <script>, HTML comments)
+ * before delegating to htmlToText so inline CSS/metadata never leaks.
+ */
+export function emailHtmlToText(html: string): string {
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '');
+  return htmlToText(cleaned);
+}
+
 function convertRichText(html: string): string {
   let text = replaceBlockquotes(html);
   text = replaceImages(text);

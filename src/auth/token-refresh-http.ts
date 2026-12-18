@@ -30,6 +30,7 @@ import {
 import { clearTokenCache } from './token-extractor.js';
 import { ErrorCode, createError } from '../types/errors.js';
 import { type Result, ok, err } from '../types/result.js';
+import { transportFetch } from '../utils/transport.js';
 import * as log from '../utils/logger.js';
 
 // ============================================================================
@@ -138,6 +139,11 @@ const REFRESH_SCOPES = [
     resource: 'chatsvcagg.teams.microsoft.com',
     scopes: 'https://chatsvcagg.teams.microsoft.com/.default offline_access',
   },
+  {
+    /** Microsoft Graph APIs (Outlook Mail). */
+    resource: 'graph.microsoft.com',
+    scopes: 'https://graph.microsoft.com/.default offline_access',
+  },
 ] as const;
 
 /** HTTP request timeout for token refresh calls (ms). */
@@ -238,6 +244,7 @@ async function refreshAccessToken(
   clientId: string,
   refreshToken: string,
   scopes: string,
+  origin: string = 'https://teams.microsoft.com',
 ): Promise<Result<TokenResponse>> {
   const url = TOKEN_ENDPOINT.replace('{tenantId}', tenantId);
 
@@ -256,11 +263,11 @@ async function refreshAccessToken(
     // a Single-Page Application (SPA). Azure AD validates that refresh token grants
     // from SPA clients include a cross-origin Origin header matching a registered
     // redirect URI. Without this, Azure AD returns AADSTS9002327.
-    const response = await fetch(url, {
+    const response = await transportFetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
-        'Origin': 'https://teams.microsoft.com',
+        'Origin': origin,
       },
       body: body.toString(),
       signal: controller.signal,
@@ -331,7 +338,7 @@ async function exchangeSkypeToken(
   const timeoutId = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
 
   try {
-    const response = await fetch(AUTHSVC_ENDPOINT, {
+    const response = await transportFetch(AUTHSVC_ENDPOINT, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${skypeSpacesToken}`,
@@ -654,12 +661,14 @@ export async function refreshTokensViaHttp(): Promise<Result<HttpRefreshResult>>
   let currentRefreshToken = cacheInfo.refreshToken;
 
   // Refresh each scope
+  const requestOrigin = teamsOrigin.origin || 'https://teams.microsoft.com';
   for (const scope of REFRESH_SCOPES) {
     const result = await refreshAccessToken(
       cacheInfo.tenantId,
       cacheInfo.clientId,
       currentRefreshToken,
       scope.scopes,
+      requestOrigin,
     );
 
     if (!result.ok) {

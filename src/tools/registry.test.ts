@@ -59,6 +59,14 @@ vi.mock('./file-tools.js', () => ({
   }],
 }));
 
+vi.mock('./outlook-tools.js', () => ({
+  outlookTools: [{
+    definition: { name: 'outlook_list_messages' },
+    schema: z.object({}),
+    handler: vi.fn().mockResolvedValue({ success: true }),
+  }],
+}));
+
 import { getToolDefinitions, getTool, invokeTool, hasTool } from './registry.js';
 
 describe('getToolDefinitions', () => {

@@ -23,6 +23,8 @@ import { authTools } from './auth-tools.js';
 import { meetingTools } from './meeting-tools.js';
 import { fileTools } from './file-tools.js';
 import { tagTools } from './tag-tools.js';
+import { copilotTools } from './copilot-tools.js';
+import { outlookTools } from './outlook-tools.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Registry
@@ -37,6 +39,8 @@ const allTools: RegistryEntry[] = [
   ...meetingTools,
   ...fileTools,
   ...tagTools,
+  ...copilotTools,
+  ...outlookTools,
 ];
 
 /** Lookup map for tools by name. */
